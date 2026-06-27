@@ -295,7 +295,7 @@ impl NodeFunction for DirListingFn {
         };
         let mut entries: Vec<(String, bool)> = Vec::with_capacity(frags.len());
         for frag in &frags {
-            let entry_host = HostPath::new(format!("{}/{}", dir_host.as_str(), frag.as_str()));
+            let entry_host = dir_host.join(frag); // reuse the OS seam's join (don't re-format the separator)
             match self.sys.stat(&entry_host) {
                 Ok(m) => entries.push((frag.as_str().to_string(), matches!(m.kind, FileKind::Dir))),
                 Err(OsError::NotFound { .. }) => continue, // raced away between listing and stat
