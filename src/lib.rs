@@ -18,6 +18,8 @@ use std::sync::Arc;
 
 pub const FILE_STATE: KindId = KindId(10);
 pub const FILE: KindId = KindId(11);
+pub const DIRECTORY_LISTING: KindId = KindId(12);
+pub const GLOB: KindId = KindId(13);
 
 // ──────────────── keys (logical, root-relative paths; never host paths) ────────────────
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
@@ -35,6 +37,16 @@ impl Key for FileKey {
 
 fn rel_of(key: &NodeKey) -> RootRelativePath {
     RootRelativePath(String::from_utf8(key.canonical().to_vec()).expect("node-key path must be utf-8"))
+}
+
+/// Map a logical root-relative path to a host path. The empty path is the root itself — joining with `/`
+/// would make `<root>/`, whose trailing slash breaks prefix-scan `list_dir` (the root-package glob bug).
+fn join_root(root: &HostPath, rel: &RootRelativePath) -> HostPath {
+    if rel.0.is_empty() {
+        root.clone()
+    } else {
+        HostPath::new(format!("{}/{}", root.as_str(), rel.0))
+    }
 }
 
 // ──────────────── values ────────────────
@@ -101,7 +113,7 @@ pub struct FileStateFn {
 }
 impl FileStateFn {
     pub fn new(sys: Arc<dyn System>, root: HostPath) -> Self { Self { sys, root } }
-    fn host(&self, rel: &RootRelativePath) -> HostPath { HostPath::new(format!("{}/{}", self.root.as_str(), rel.0)) }
+    fn host(&self, rel: &RootRelativePath) -> HostPath { join_root(&self.root, rel) }
 }
 impl NodeFunction for FileStateFn {
     fn compute(&self, key: &NodeKey, _ctx: &mut dyn DemandContext) -> ComputeResult {
@@ -126,7 +138,7 @@ pub struct FileFn {
 }
 impl FileFn {
     pub fn new(sys: Arc<dyn System>, root: HostPath) -> Self { Self { sys, root } }
-    fn host(&self, rel: &RootRelativePath) -> HostPath { HostPath::new(format!("{}/{}", self.root.as_str(), rel.0)) }
+    fn host(&self, rel: &RootRelativePath) -> HostPath { join_root(&self.root, rel) }
 }
 impl NodeFunction for FileFn {
     fn compute(&self, key: &NodeKey, ctx: &mut dyn DemandContext) -> ComputeResult {
@@ -166,9 +178,167 @@ impl NodeFunction for FileFn {
     }
 }
 
-/// Register both source node-kinds on an engine over `sys` rooted at `root`. The composition root calls this
+// ──────────────── DIRECTORY_LISTING + GLOB (the next layer up) ────────────────
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
+pub struct DirListingKey(pub RootRelativePath);
+impl Key for DirListingKey {
+    fn kind(&self) -> KindId { DIRECTORY_LISTING }
+    fn encode(&self) -> Vec<u8> { self.0 .0.clone().into_bytes() }
+}
+/// Key for a single-directory glob: the directory + a wildcard pattern (`*` supported).
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
+pub struct GlobKey {
+    pub dir: RootRelativePath,
+    pub pattern: String,
+}
+impl Key for GlobKey {
+    fn kind(&self) -> KindId { GLOB }
+    fn encode(&self) -> Vec<u8> {
+        let mut b = self.dir.0.clone().into_bytes();
+        b.push(0); // NUL separator — neither a path nor a pattern contains it
+        b.extend_from_slice(self.pattern.as_bytes());
+        b
+    }
+}
+fn decode_glob(key: &NodeKey) -> (RootRelativePath, String) {
+    let raw = key.canonical();
+    let split = raw.iter().position(|&b| b == 0).expect("glob key has a NUL separator");
+    let dir = String::from_utf8(raw[..split].to_vec()).expect("utf-8 dir");
+    let pattern = String::from_utf8(raw[split + 1..].to_vec()).expect("utf-8 pattern");
+    (RootRelativePath(dir), pattern)
+}
+
+/// DIRECTORY_LISTING value: the directory's entries as sorted `(name, is_dir)` — names + kinds, NO content.
+/// A file's content changing does not change this value, so a glob over it is naturally insulated.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct DirListing(pub Vec<(String, bool)>);
+impl Value for DirListing {
+    fn policy(&self) -> ValuePolicy {
+        ValuePolicy { comparable: true, always_dirty: false, shareable: true, serializable: true, process_local: false }
+    }
+    fn value_eq(&self, other: &dyn Value) -> bool {
+        other.as_any().downcast_ref::<DirListing>().is_some_and(|o| o == self)
+    }
+    fn content_digest(&self) -> Digest {
+        let mut b = Vec::new();
+        for (n, d) in &self.0 {
+            b.push(if *d { 1 } else { 0 });
+            b.extend_from_slice(n.as_bytes());
+            b.push(0);
+        }
+        Digest::of(&b)
+    }
+    fn as_any(&self) -> &dyn Any { self }
+}
+
+/// GLOB value: the sorted root-relative paths of the matched files.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct GlobMatch(pub Vec<String>);
+impl Value for GlobMatch {
+    fn policy(&self) -> ValuePolicy {
+        ValuePolicy { comparable: true, always_dirty: false, shareable: true, serializable: true, process_local: false }
+    }
+    fn value_eq(&self, other: &dyn Value) -> bool {
+        other.as_any().downcast_ref::<GlobMatch>().is_some_and(|o| o == self)
+    }
+    fn content_digest(&self) -> Digest { Digest::of(self.0.join("\0").as_bytes()) }
+    fn as_any(&self) -> &dyn Any { self }
+}
+
+/// Minimal wildcard matcher: `*` matches any run (incl. empty); every other byte is literal. No `?`/`**`.
+pub fn glob_match(pat: &[u8], s: &[u8]) -> bool {
+    let (mut p, mut t) = (0usize, 0usize);
+    let (mut star, mut mark) = (None, 0usize);
+    while t < s.len() {
+        // Check the wildcard BEFORE literal equality: a '*' in the pattern is always a wildcard, even when
+        // the name byte is itself a literal '*' (0x2a) — otherwise the backtrack anchor is never set.
+        if p < pat.len() && pat[p] == b'*' {
+            star = Some(p);
+            mark = t;
+            p += 1;
+        } else if p < pat.len() && pat[p] == s[t] {
+            p += 1;
+            t += 1;
+        } else if let Some(sp) = star {
+            p = sp + 1;
+            mark += 1;
+            t = mark;
+        } else {
+            return false;
+        }
+    }
+    while p < pat.len() && pat[p] == b'*' {
+        p += 1;
+    }
+    p == pat.len()
+}
+
+/// `DIRECTORY_LISTING`: a leaf that lists a directory (`list_dir` + stat each entry for its kind). A missing
+/// directory is the empty listing (not an error). Invalidated by `Diff` when the dir's entry set changes.
+pub struct DirListingFn {
+    sys: Arc<dyn System>,
+    root: HostPath,
+}
+impl DirListingFn {
+    pub fn new(sys: Arc<dyn System>, root: HostPath) -> Self { Self { sys, root } }
+    fn host(&self, rel: &RootRelativePath) -> HostPath { join_root(&self.root, rel) }
+}
+impl NodeFunction for DirListingFn {
+    fn compute(&self, key: &NodeKey, _ctx: &mut dyn DemandContext) -> ComputeResult {
+        let rel = rel_of(key);
+        let dir_host = self.host(&rel);
+        let frags = match self.sys.list_dir(&dir_host) {
+            Ok(f) => f,
+            Err(OsError::NotFound { .. }) => return ComputeResult::Ready(Arc::new(DirListing(Vec::new()))),
+            Err(e) => return ComputeResult::Error(map_os(e)),
+        };
+        let mut entries: Vec<(String, bool)> = Vec::with_capacity(frags.len());
+        for frag in &frags {
+            let entry_host = HostPath::new(format!("{}/{}", dir_host.as_str(), frag.as_str()));
+            match self.sys.stat(&entry_host) {
+                Ok(m) => entries.push((frag.as_str().to_string(), matches!(m.kind, FileKind::Dir))),
+                Err(OsError::NotFound { .. }) => continue, // raced away between listing and stat
+                Err(e) => return ComputeResult::Error(map_os(e)),
+            }
+        }
+        entries.sort();
+        ComputeResult::Ready(Arc::new(DirListing(entries)))
+    }
+}
+
+/// `GLOB`: depends on `DIRECTORY_LISTING(dir)` only (NOT on file content), filters entries by the pattern
+/// and to regular files, and yields their sorted root-relative paths.
+pub struct GlobFn;
+impl NodeFunction for GlobFn {
+    fn compute(&self, key: &NodeKey, ctx: &mut dyn DemandContext) -> ComputeResult {
+        let (dir, pattern) = decode_glob(key);
+        let dl_key = NodeKey::from_key(&DirListingKey(dir.clone()));
+        let listing = match ctx.request(&dl_key) {
+            Demand::Missing => return ComputeResult::Missing { recorded_dep_keys: vec![dl_key] },
+            Demand::Ready(v) => v,
+        };
+        let dl = match listing.as_any().downcast_ref::<DirListing>() {
+            Some(d) => d,
+            None => return ComputeResult::Error(razel_core::Error::Invalid {
+                what: "DIRECTORY_LISTING value".into(),
+                detail: "dependency was not a DirListing".into(),
+            }),
+        };
+        let pat = pattern.as_bytes();
+        let mut matched: Vec<String> = dl.0.iter()
+            .filter(|(name, is_dir)| !*is_dir && glob_match(pat, name.as_bytes()))
+            .map(|(name, _)| if dir.0.is_empty() { name.clone() } else { format!("{}/{}", dir.0, name) })
+            .collect();
+        matched.sort();
+        ComputeResult::Ready(Arc::new(GlobMatch(matched)))
+    }
+}
+
+/// Register the source node-kinds on an engine over `sys` rooted at `root`. The composition root calls this
 /// with its concrete `Engine` (coerced to `&mut dyn DemandEngine`) — `razel-source` never names an impl.
 pub fn register_source_kinds(engine: &mut dyn DemandEngine, sys: Arc<dyn System>, root: HostPath) {
     engine.register(FILE_STATE, Box::new(FileStateFn::new(sys.clone(), root.clone())));
-    engine.register(FILE, Box::new(FileFn::new(sys, root)));
+    engine.register(FILE, Box::new(FileFn::new(sys.clone(), root.clone())));
+    engine.register(DIRECTORY_LISTING, Box::new(DirListingFn::new(sys, root)));
+    engine.register(GLOB, Box::new(GlobFn));
 }
