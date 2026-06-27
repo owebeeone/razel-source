@@ -1,0 +1,17 @@
+[package]
+name = "razel-source"
+version = "0.1.0"
+edition = "2021"
+description = "razelv4 source-graph node-kinds (FILE_STATE / FILE) over the engine + OS seams (role: logic)."
+
+[dependencies]
+razel-core = { path = "../razel-core", version = "0.1.0" }
+razel-ids = { path = "../razel-ids", version = "0.1.0" }
+razel-engine-api = { path = "../razel-engine-api", version = "0.1.0" }
+razel-os-api = { path = "../razel-os-api", version = "0.1.0" }
+# NB: APIs + spine ONLY — never the engine/os IMPLs. A composition root (razel-host) wires those.
+
+[features]
+# Mutant: fold mtime into FILE's content digest, so a touch (mtime-only change) wrongly changes FILE —
+# turns razel-host's `touch_without_content_change_is_cut_off` RED (red-first evidence for the stat≠content split).
+mutant_file_hashes_stat = []
