@@ -41,7 +41,8 @@ fn rel_of(key: &NodeKey) -> RootRelativePath {
 
 /// Map a logical root-relative path to a host path. The empty path is the root itself — joining with `/`
 /// would make `<root>/`, whose trailing slash breaks prefix-scan `list_dir` (the root-package glob bug).
-fn join_root(root: &HostPath, rel: &RootRelativePath) -> HostPath {
+/// `pub` so sibling logic crates (e.g. `razel-load`) reuse the same guarded join rather than re-derive it.
+pub fn join_root(root: &HostPath, rel: &RootRelativePath) -> HostPath {
     if rel.0.is_empty() {
         root.clone()
     } else {
