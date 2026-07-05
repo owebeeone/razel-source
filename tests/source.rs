@@ -35,6 +35,7 @@ impl DemandContext for PresetCtx {
             None => Demand::Missing,
         }).collect()
     }
+    fn register_dep(&mut self, _key: &NodeKey) {}
 }
 
 #[test]
