@@ -14,5 +14,17 @@ razel-os-api = { path = "../razel-os-api", version = "0.1.0" }
 
 [features]
 # Mutant: fold mtime into FILE's content digest, so a touch (mtime-only change) wrongly changes FILE —
-# turns razel-host's `touch_without_content_change_is_cut_off` RED (red-first evidence for the stat≠content split).
+# turns razel-host's `touch_without_content_change_is_cut_off` and tests/leaves_conformance.rs's
+# `digest_and_metadata_fingerprints_not_conflated` RED (red-first evidence for the stat≠content split).
 mutant_file_hashes_stat = []
+# Mutant: FILE_STATE turns path ABSENCE into a loud error instead of the value `Nonexistent` — turns
+# `source_absence_is_value_not_restart` RED (the absence-as-value law).
+mutant_source_absence_as_error = []
+# Mutant: FILE absorbs a byte-read of an absent path into "exists, empty content" instead of a typed
+# error — turns `read_missing_file_returns_notfound_not_compute_missing` RED (the probe fail-closed law).
+mutant_read_missing_as_empty = []
+# Mutant: GLOB demands each match's FILE content (the insulation break) — turns
+# `glob_value_derives_from_listings_not_content` + razel-host's `content_change_does_not_disturb_glob` RED.
+mutant_glob_depends_on_content = []
+# Mutant: GLOB skips its deterministic output sort — turns `glob_matches_deterministic_order` RED.
+mutant_glob_unsorted_matches = []

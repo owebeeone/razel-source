@@ -16,6 +16,8 @@ use razel_os_api::{FileKind, HostPath, OsError, System};
 use std::any::Any;
 use std::sync::Arc;
 
+pub mod mock;
+
 pub const FILE_STATE: KindId = KindId(10);
 pub const FILE: KindId = KindId(11);
 pub const DIRECTORY_LISTING: KindId = KindId(12);
@@ -126,7 +128,15 @@ impl NodeFunction for FileStateFn {
                 file_id: m.file_id,
                 is_dir: matches!(m.kind, FileKind::Dir),
             })),
-            Err(OsError::NotFound { .. }) => ComputeResult::Ready(Arc::new(FileState::Nonexistent)),
+            Err(e @ OsError::NotFound { .. }) => {
+                if cfg!(feature = "mutant_source_absence_as_error") {
+                    // MUTANT: absence leaks as a loud error instead of the VALUE `Nonexistent` —
+                    // turns `source_absence_is_value_not_restart` RED (REQ-SOURCELEAF-002).
+                    ComputeResult::Error(map_os(e))
+                } else {
+                    ComputeResult::Ready(Arc::new(FileState::Nonexistent))
+                }
+            }
             Err(e) => ComputeResult::Error(map_os(e)),
         }
     }
@@ -173,7 +183,17 @@ impl NodeFunction for FileFn {
                     };
                     ComputeResult::Ready(Arc::new(FileValue { exists: true, content }))
                 }
-                Err(e) => ComputeResult::Error(map_os(e)),
+                Err(e) => {
+                    if cfg!(feature = "mutant_read_missing_as_empty") && matches!(e, OsError::NotFound { .. }) {
+                        // MUTANT: a byte-read of an absent path absorbs into "exists, empty content"
+                        // instead of a typed loud error — turns
+                        // `read_missing_file_returns_notfound_not_compute_missing` RED
+                        // (REQ-SOURCELEAF-002; the REQ-FILESYSTEM-004 probe fail-closed law).
+                        ComputeResult::Ready(Arc::new(FileValue { exists: true, content: Digest::of(&[]) }))
+                    } else {
+                        ComputeResult::Error(map_os(e))
+                    }
+                }
             },
         }
     }
@@ -330,7 +350,23 @@ impl NodeFunction for GlobFn {
             .filter(|(name, is_dir)| !*is_dir && glob_match(pat, name.as_bytes()))
             .map(|(name, _)| if dir.0.is_empty() { name.clone() } else { format!("{}/{}", dir.0, name) })
             .collect();
-        matched.sort();
+        if cfg!(feature = "mutant_glob_depends_on_content") {
+            // MUTANT: the glob wrongly demands each match's FILE content — the insulation break; a
+            // content-only edit now re-runs the glob. Turns `glob_value_derives_from_listings_not_content`
+            // (unit) and razel-host's `content_change_does_not_disturb_glob` RED (REQ-SOURCE-002).
+            for m in &matched {
+                let fk = NodeKey::from_key(&FileKey(RootRelativePath(m.clone())));
+                if let Demand::Missing = ctx.request(&fk) {
+                    return ComputeResult::Missing { recorded_dep_keys: vec![fk] };
+                }
+            }
+        }
+        if cfg!(feature = "mutant_glob_unsorted_matches") {
+            // MUTANT: skip the deterministic output sort — turns `glob_matches_deterministic_order` RED
+            // (REQ-SOURCE-005).
+        } else {
+            matched.sort();
+        }
         ComputeResult::Ready(Arc::new(GlobMatch(matched)))
     }
 }
