@@ -1,0 +1,18 @@
+# razel-source/BUILD.bazel — razel building its OWN source node-kinds crate (FileState/glob; part of
+# razel-daemon's fat closure). Direct deps: razel-core, razel-ids, razel-engine-api, razel-os-api.
+load("//rules/rust:rust.bzl", "rust_library")
+
+rust_library(
+    name = "razel_source",
+    srcs = [
+        "src/lib.rs",  # crate root (listed first)
+        "src/mock.rs",
+    ],
+    deps = [
+        "//razel-core:razel_core",
+        "//razel-ids:razel_ids",
+        "//razel-engine-api:razel_engine_api",
+        "//razel-os-api:razel_os_api",
+    ],
+    visibility = ["//visibility:public"],  # consumed cross-package (load, package, analysis, action, host)
+)

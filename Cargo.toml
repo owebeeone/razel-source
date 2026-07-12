@@ -28,3 +28,8 @@ mutant_read_missing_as_empty = []
 mutant_glob_depends_on_content = []
 # Mutant: GLOB skips its deterministic output sort — turns `glob_matches_deterministic_order` RED.
 mutant_glob_unsorted_matches = []
+# Mutant (T17 external roots, D1 two-space rule): `resolve_source_path` ignores the registry — an
+# `external/<repo>/…` exec path resolves against the WORKSPACE root (a planted decoy) instead of the repo's
+# registry root, and an undeclared repo is absorbed instead of failing closed. Turns
+# `external_source_reads_registry_root_not_workspace_decoy` RED (decoy-proven).
+mutant_external_repo_falls_back_to_workspace_root = []
